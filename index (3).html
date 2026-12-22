@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Orbes : hand tracking</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;overflow:hidden;background:#0d0a24;color:#fff;font-family:system-ui,sans-serif}
+  canvas{display:block;width:100%;height:100%;touch-action:none}
+  #start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:24px;background:radial-gradient(circle at 50% 35%,#35206e,#0d0a24 70%)}
+  #orbs{display:flex;margin-bottom:28px}
+  #orbs i{width:84px;height:84px;border-radius:50%;mix-blend-mode:screen;background:radial-gradient(circle,#fff,#2f8bff 30%,transparent 70%)}
+  #orbs i+i{margin-left:-24px;background:radial-gradient(circle,#fff,#ff3b4e 30%,transparent 70%)}
+  h1{font-size:2.6rem;margin:0 0 10px;letter-spacing:-.03em}
+  p{max-width:30em;line-height:1.45;margin:0 0 20px}
+  button{font:600 1rem system-ui,sans-serif;border:0;border-radius:99px;padding:14px 24px;background:#a44bff;color:#fff}
+  button:disabled{opacity:.5}
+  #hud{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none;padding:calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom))}
+  #tip{align-self:center;background:#0d0a24cc;border-radius:16px;padding:10px 16px;text-align:center}
+  #bar{display:flex;gap:8px;justify-content:center;align-items:center;flex-wrap:wrap;pointer-events:auto}
+  #bar button,#bar label{background:#0d0a24cc;border-radius:99px;padding:10px 14px;font-size:.9rem}
+  input{vertical-align:middle;width:90px;accent-color:#a44bff}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted hidden></video>
+
+<div id="start">
+  <div id="orbs"><i></i><i></i></div>
+  <h1>Orbes</h1>
+  <p id="msg">Tiens ton téléphone d’une main. Avec l’autre, crée des boules d’énergie et lance-les.</p>
+  <button id="go">Autoriser la caméra</button>
+</div>
+
+<div id="hud" hidden>
+  <div id="tip"></div>
+  <div id="bar">
+    <div id="heroes" style="width:100%;display:flex;gap:8px;justify-content:center;order:2"></div>
+    <button id="photo">📸 Photo</button>
+    <button id="flip">Changer de caméra</button>
+    <button id="mute">Son activé</button>
+    <label>Lancer facile <input id="sens" type="range" min="1" max="10" value="5"></label>
+  </div>
+</div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const v = $('v'), c = $('c'), g = c.getContext('2d');
+let BLUE, RED, PURPLE, hero = 0, faceAI, face = null, tick = 0;
+let before = 0, flash = 0, zone = 0, hold = 0, cooldown = 0, shield = false;
+const LINKS = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+let facing = 'user', stream, detector, running = false;
+let hand = null, smooth = null, seen = 0, videoTime = -1, last = 0;
+let fingers = [{up:false,n:0},{up:false,n:0}];
+let purple = null, armed = true, history = [], shots = [], sparks = [], waves = [], thrown = 0;
+let audio, muted = false;
+
+const dist = (a,b) => Math.hypot(a.x-b.x, a.y-b.y, (a.z||0)-(b.z||0));
+const flat = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+
+function sound(from, to, dur, type='sine') {
+  if (muted || !audio) return;
+  const o = audio.createOscillator(), a = audio.createGain(), t = audio.currentTime;
+  o.type = type;
+  o.frequency.setValueAtTime(from, t);
+  o.frequency.exponentialRampToValueAtTime(to, t+dur);
+  a.gain.setValueAtTime(.15, t);
+  a.gain.exponentialRampToValueAtTime(.001, t+dur);
+  o.connect(a).connect(audio.destination);
+  o.start(); o.stop(t+dur);
+}
+
+async function openCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('ouvre la page avec un lien https.');
+  stream?.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({audio:false,
+    video:{facingMode:facing, width:{ideal:960}, height:{ideal:540}, frameRate:{ideal:30}}});
+  v.srcObject = stream;
+  await v.play();
+}
+
+async function loadDetector() {
+  const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const {HandLandmarker, FilesetResolver} = await import(base + '/vision_bundle.mjs');
+  const files = await FilesetResolver.forVisionTasks(base + '/wasm');
+  const make = delegate => HandLandmarker.createFromOptions(files, {
+    baseOptions:{delegate, modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
+    runningMode:'VIDEO', numHands:1,
+    minHandDetectionConfidence:.4, minHandPresenceConfidence:.4, minTrackingConfidence:.4
+  });
+  const {FaceLandmarker} = await import(base + '/vision_bundle.mjs');
+  faceAI = await FaceLandmarker.createFromOptions(files, {runningMode:'VIDEO', numFaces:1,
+    baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task'}});
+  try { return await make('GPU'); } catch { return make('CPU'); }
+}
+
+$('go').onclick = async () => {
+  const go = $('go');
+  go.disabled = true;
+  try {
+    if (!stream) {
+      await openCamera();
+      go.textContent = 'Activer le hand tracking';
+      $('msg').textContent = 'Caméra autorisée. Monte le son, puis active le hand tracking.';
+    } else {
+      audio ??= new (window.AudioContext || window.webkitAudioContext)();
+      audio.resume();
+      $('msg').textContent = 'Chargement, quelques secondes…';
+      detector ??= await loadDetector();
+      $('start').hidden = true;
+      $('hud').hidden = false;
+      running = true;
+      navigator.wakeLock?.request('screen').catch(() => {});
+    }
+  } catch (e) {
+    $('msg').textContent = e.name === 'NotAllowedError'
+      ? 'Accès refusé. Autorise la caméra dans les réglages du navigateur, puis réessaie.'
+      : 'Erreur : ' + e.message;
+  }
+  go.disabled = false;
+};
+
+$('flip').onclick = async () => {
+  facing = facing === 'user' ? 'environment' : 'user';
+  smooth = hand = purple = face = null; history = []; hold = zone = 0; shield = false; fingers.forEach(f => { f.up = false; f.n = 0; });
+  try { await openCamera(); } catch (e) { $('tip').textContent = 'Erreur : ' + e.message; }
+};
+$('mute').onclick = () => {
+  muted = !muted;
+  $('mute').textContent = muted ? 'Son coupé' : 'Son activé';
+};
+
+function toScreen(p) {
+  const s = Math.max(innerWidth/v.videoWidth, innerHeight/v.videoHeight);
+  const w = v.videoWidth*s, h = v.videoHeight*s;
+  const x = (innerWidth-w)/2 + p.x*w;
+  return {x: facing === 'user' ? innerWidth-x : x, y:(innerHeight-h)/2 + p.y*h};
+}
+
+function detect(now) {
+  if (v.currentTime === videoTime) return;
+  videoTime = v.currentTime;
+  if (tick++ % 4 === 0) {
+    const f = faceAI.detectForVideo(v, now).faceLandmarks[0];
+    const next = f && [10,152,33,263,1].map(n => toScreen(f[n]));
+    face = next ? next.map((p,k) => face ? {x:face[k].x+(p.x-face[k].x)*.75, y:face[k].y+(p.y-face[k].y)*.75} : p) : null;
+  }
+  const res = detector.detectForVideo(v, now);
+  if (!res.landmarks.length) {
+    if (now - seen > 450) {
+      hand = smooth = purple = null; hold = 0; shield = false; history = []; armed = true;
+      fingers.forEach(f => { f.up = false; f.n = 0; });
+    }
+    return;
+  }
+  seen = now;
+  const raw = res.landmarks[0].map(toScreen), world = res.worldLandmarks[0];
+  // Lissage adaptatif : stable à l’arrêt, réactif en mouvement
+  const dt = Math.min(.1, Math.max(.001, (now-before)/1000)); before = now;
+  const alpha = cut => 1/(1 + 1/(6.283*cut*dt));
+  smooth = smooth ? raw.map((p,i) => {
+    const o = smooth[i], ad = alpha(1.5);
+    const dx = o.dx + ((p.x-o.x)/dt - o.dx)*ad, dy = o.dy + ((p.y-o.y)/dt - o.dy)*ad;
+    const k = alpha(1.6 + .025*Math.hypot(dx,dy));
+    return {x:o.x+(p.x-o.x)*k, y:o.y+(p.y-o.y)*k, dx, dy};
+  }) : raw.map(p => ({...p, dx:0, dy:0}));
+  hand = {p:smooth, world};
+
+  // Doigts levés, confirmés sur 2 images pour éviter le clignotement
+  [[5,6,8],[9,10,12]].forEach(([mcp,pip,tip],i) => {
+    const f = fingers[i];
+    const reach = dist(world[tip],world[0]) / dist(world[pip],world[0]);
+    const u = world[pip], p = world[mcp], t = world[tip];
+    const cos = ((u.x-p.x)*(t.x-u.x) + (u.y-p.y)*(t.y-u.y) + (u.z-p.z)*(t.z-u.z)) / (dist(p,u)*dist(u,t));
+    const up = reach > (f.up ? 1.02 : 1.08) && cos > (f.up ? .3 : .55);
+    f.n = up === f.up ? 0 : f.n+1;
+    if (f.n >= 2) {
+      f.up = up; f.n = 0;
+      if (up) sound(i ? 330 : 440, i ? 660 : 880, .15);
+    }
+  });
+
+  // Pixels par mètre : ne dépend presque pas de la rotation de la main
+  const bones = [[0,5],[0,9],[0,17],[5,17]];
+  const scale = bones.reduce((s,[a,b]) => s+flat(raw[a],raw[b]), 0) /
+                bones.reduce((s,[a,b]) => s+flat(world[a],world[b]), 0);
+  update(now, scale);
+}
+
+function burst(x, y, color, n, speed) {
+  for (let i=0; i<n; i++) {
+    const a = Math.random()*7, s = speed*(.3+Math.random());
+    sparks.push({x, y, vx:Math.cos(a)*s, vy:Math.sin(a)*s, life:1, color});
+  }
+}
+
+function update(now, scale) {
+  const [i,m] = fingers, w = hand.world;
+  const reach = [[8,6],[12,10],[16,14],[20,18]].map(([t,p]) => dist(w[t],w[0])/dist(w[p],w[0]));
+  const open = i.up && m.up && reach.every(r => r > 1.1);
+  shield = reach.every(r => r < 1);
+  if (shield) { purple = null; history = []; hold = 0; return; }
+  if (open) {
+    purple = null; history = [];
+    hold ||= now;
+    if (now-hold > 1200 && now > cooldown) {
+      zone = now; cooldown = now+14000; hit(now, 16);
+      waves.push({x:innerWidth/2, y:innerHeight/2, t:now});
+      sound(60, 700, 1.4, 'sawtooth');
+      navigator.vibrate?.([100,50,200]);
+    }
+    return;
+  }
+  hold = 0;
+  if (!i.up || !m.up) {
+    if (purple) sound(500, 80, .3);
+    purple = null; armed = true; history = [];
+    return;
+  }
+  const gap = dist(w[8],w[12]) / dist(w[0],w[9]);
+  if (gap > .65) armed = true;
+  const x = (hand.p[8].x+hand.p[12].x)/2, y = (hand.p[8].y+hand.p[12].y)/2;
+  if (!purple) {
+    if (armed && gap < .42) {
+      purple = {born:now}; history = [];
+      burst(x, y, PURPLE, 50, 7);
+      waves.push({x, y, t:now}); hit(now, 9);
+      sound(120, 900, .5, 'sawtooth');
+      navigator.vibrate?.(60);
+    }
+    return;
+  }
+  history.push({t:now, scale});
+  history = history.filter(h => now-h.t < 300);
+  const need = .34 - $('sens').value*.028;
+  const change = scale/history[0].scale;
+  const pushed = facing === 'user' ? change > 1+need : change < 1-need;
+  if (pushed && now-purple.born > 500) {
+    shots.push({x, y, r:purpleRadius(now), t:now});
+    purple = null; armed = false; history = []; thrown++;
+    sound(900, 60, .8, 'square');
+    navigator.vibrate?.([40,30,90]);
+  }
+}
+
+const baseRadius = () => Math.max(12, flat(hand.p[0],hand.p[9])*.15);
+// La grosse boule grossit tant qu’on la charge (3 secondes au maximum)
+const purpleRadius = now => baseRadius()*(1.6 + Math.min(1.4,(now-purple.born)/2100));
+
+let shake = 0, impact = 0;
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+function hit(now, force) { impact = now; if (!calm) shake = force; }
+
+// Éclair en zigzag, redessiné à chaque image
+function bolt(x, y, r, color) {
+  let a = Math.random()*7;
+  g.strokeStyle = `rgb(${color})`;
+  g.beginPath(); g.moveTo(x+Math.cos(a)*r*.6, y+Math.sin(a)*r*.6);
+  for (let k=1; k<6; k++) {
+    a += (Math.random()-.5)*.9;
+    const d = r*(.6+k*.38);
+    g.lineTo(x+Math.cos(a)*d, y+Math.sin(a)*d);
+  }
+  g.lineWidth = 5; g.stroke();
+  g.strokeStyle = '#fff'; g.lineWidth = 1.5; g.stroke();
+}
+
+// Lignes de vitesse qui convergent vers l'impact
+function speedLines(now) {
+  const age = now-impact;
+  if (calm || age > 450) return;
+  const W = innerWidth, H = innerHeight, R = Math.hypot(W,H);
+  g.fillStyle = `rgba(255,255,255,${.7*(1-age/450)})`;
+  for (let k=0; k<48; k++) {
+    const a = k/48*6.283 + Math.random()*.08, d = R*(.28+Math.random()*.15);
+    g.beginPath();
+    g.moveTo(W/2+Math.cos(a)*d, H/2+Math.sin(a)*d);
+    g.lineTo(W/2+Math.cos(a-.018)*R, H/2+Math.sin(a-.018)*R);
+    g.lineTo(W/2+Math.cos(a+.018)*R, H/2+Math.sin(a+.018)*R);
+    g.fill();
+  }
+}
+
+// Flammes d'aura qui montent autour de la boule chargée
+function aura(x, y, r, color, now) {
+  for (let k=0; k<14; k++) {
+    const q = (now/550 + k*.618) % 1, side = Math.sin(k*2.4)*r*2*(1-q*.6);
+    const px = x+side, py = y+r-q*r*5, w = r*.35*(1-q);
+    g.fillStyle = `rgba(${color},${.5*(1-q)})`;
+    g.beginPath(); g.moveTo(px-w, py);
+    g.quadraticCurveTo(px-w, py+w*2, px+w, py);
+    g.quadraticCurveTo(px+Math.sin(now/80+k)*w, py-w*3, px, py-w*5);
+    g.fill();
+  }
+}
+
+function orb(x, y, r, color, now) {
+  const R = r*(2.4 + Math.sin(now/100)*.15);
+  const gr = g.createRadialGradient(x,y,0,x,y,R);
+  gr.addColorStop(0,'#fff');
+  gr.addColorStop(.2,`rgb(${color})`);
+  gr.addColorStop(.45,`rgba(${color},.55)`);
+  gr.addColorStop(1,`rgba(${color},0)`);
+  g.fillStyle = gr;
+  g.beginPath(); g.arc(x,y,R,0,7); g.fill();
+  g.strokeStyle = `rgba(${color},.9)`;
+  g.lineWidth = 2;
+  for (let k=0; k<3; k++) {
+    g.beginPath();
+    g.ellipse(x, y, r*1.4, r*.45, now/400 + k*2.1, 0, 4.5);
+    g.stroke();
+  }
+  if (Math.random() < .35) burst(x, y, color, 1, 2.5);
+}
+
+function effects(now, dt) {
+  territory(now);
+  speedLines(now);
+  filter(now);
+  if (hand && hold && now > cooldown) {
+    const p = hand.p[9], k = Math.min(1,(now-hold)/1200);
+    g.strokeStyle = `rgb(${BLUE})`; g.lineWidth = 8; g.lineCap = 'round';
+    g.beginPath(); g.arc(p.x, p.y, baseRadius()*4, -1.57, -1.57+k*6.283); g.stroke();
+  }
+  const age = now-zone;
+  if (zone && age < 2600) {
+    g.save();
+    g.globalCompositeOperation = 'source-over';
+    g.globalAlpha = Math.min(1, age/250, (2600-age)/500);
+    g.textAlign = 'center';
+    g.font = `800 ${Math.min(34, innerWidth/13)}px system-ui`;
+    g.shadowColor = `rgb(${PURPLE})`; g.shadowBlur = 24; g.fillStyle = '#fff';
+    const [first, name] = HEROES[hero].zone.split(' : ');
+    g.fillText(first, innerWidth/2, innerHeight*.2);
+    g.fillText(name, innerWidth/2, innerHeight*.2+42);
+    g.restore();
+  }
+  if (now-flash < 250) {
+    g.fillStyle = `rgba(255,255,255,${1-(now-flash)/250})`;
+    g.fillRect(0,0,innerWidth,innerHeight);
+  }
+  if (hand && shield) {
+    const p = hand.p[9], R = baseRadius()*7;
+    g.strokeStyle = `rgba(${PURPLE},.8)`; g.lineWidth = 4;
+    for (let k=1; k<4; k++) polygon(p.x, p.y, R*k/3, 6, now/600*(k%2?1:-1));
+  }
+  if (hand) {
+    g.strokeStyle = 'rgba(190,220,255,.35)';
+    g.lineWidth = 3;
+    for (const line of LINKS) {
+      g.beginPath();
+      line.forEach((n,k) => g[k ? 'lineTo' : 'moveTo'](hand.p[n].x, hand.p[n].y));
+      g.stroke();
+    }
+    [8,12].forEach((n,k) => {
+      g.strokeStyle = g.fillStyle = `rgb(${k ? RED : BLUE})`; g.lineWidth = 2;
+      g.beginPath(); g.arc(hand.p[n].x, hand.p[n].y, 9, 0, 7);
+      fingers[k].up ? g.fill() : g.stroke();
+    });
+    if (purple) {
+      const a = hand.p[8], b = hand.p[12];
+      const x = (a.x+b.x)/2, y = (a.y+b.y)/2, r = purpleRadius(now);
+      aura(x, y, r, PURPLE, now);
+      orb(x, y, r, PURPLE, now);
+      for (let k=0; k<3; k++) bolt(x, y, r, PURPLE);
+    } else {
+      if (fingers[0].up) orb(hand.p[8].x, hand.p[8].y, baseRadius(), BLUE, now);
+      if (fingers[1].up) orb(hand.p[12].x, hand.p[12].y, baseRadius(), RED, now);
+    }
+  }
+  shots = shots.filter(s => {
+    const k = Math.min(1,(now-s.t)/900), e = 1-(1-k)**3;
+    const x = s.x + (innerWidth/2-s.x)*e, y = s.y + (innerHeight*.38-s.y)*e;
+    orb(x, y, s.r*(1-k*.8), PURPLE, now);
+    burst(x, y, PURPLE, 4, 3);
+    if (k < 1) return true;
+    burst(x, y, PURPLE, 90, 11);
+    waves.push({x, y, t:now}); hit(now, 22);
+    sound(160, 35, .6, 'triangle');
+    return false;
+  });
+  waves = waves.filter(w => now-w.t < 600);
+  for (const w of waves) {
+    const k = (now-w.t)/600;
+    g.strokeStyle = `rgba(${PURPLE},${1-k})`;
+    g.lineWidth = 12*(1-k);
+    g.beginPath(); g.arc(w.x, w.y, k*220, 0, 7); g.stroke();
+  }
+  sparks = sparks.filter(s => (s.life -= .03*dt) > 0).slice(-350);
+  for (const s of sparks) {
+    s.x += s.vx*dt; s.y += s.vy*dt;
+    s.vy += [-.12, .14, .04][hero]*dt; s.vx *= .97; s.vy *= .97;
+    g.strokeStyle = `rgba(${s.color},${s.life})`; g.lineCap = 'round';
+    g.lineWidth = (hero === 2 ? 8 : 4)*s.life;
+    g.beginPath(); g.moveTo(s.x, s.y);
+    g.lineTo(s.x - s.vx*(hero === 2 ? 1 : 3), s.y - s.vy*(hero === 2 ? 1 : 3));
+    g.stroke();
+  }
+}
+
+function tip() {
+  const [i,m] = fingers;
+  const text = !hand ? 'Montre ta main à la caméra'
+    : zone && now0() - zone < 8000 ? HEROES[hero].zone
+    : shield ? 'Bouclier activé'
+    : hold ? (now0() > cooldown ? 'Garde la main ouverte…' : 'Territoire en recharge')
+    : purple ? 'Pousse ta main vers ' + (facing === 'user' ? 'l’écran' : 'l’avant')
+    : i.up && m.up ? (armed ? 'Colle tes deux doigts' : 'Écarte les doigts ou baisses-en un')
+    : i.up ? 'Lève aussi le majeur'
+    : m.up ? 'Lève aussi l’index' : 'Lève l’index et le majeur';
+  const full = thrown ? `${text} (lancers : ${thrown})` : text;
+  if ($('tip').textContent !== full) $('tip').textContent = full;
+}
+
+const now0 = () => performance.now();
+const HEROES = [
+  {name:'Braise', icon:'🔥', zone:'Territoire : la Forge sans fin', c:['255,170,30','255,60,40','255,110,20'], sides:3},
+  {name:'Givre', icon:'❄️', zone:'Territoire : le Palais muet', c:['120,230,255','210,240,255','70,170,255'], sides:6},
+  {name:'Sylve', icon:'🌿', zone:'Territoire : la Forêt qui veille', c:['180,255,80','40,220,170','60,255,120'], sides:5}
+];
+function pick(n) {
+  hero = n; [BLUE, RED, PURPLE] = HEROES[n].c; sparks = [];
+  [...$('heroes').children].forEach((b,k) => b.style.outline = k === n ? '3px solid #fff' : 'none');
+}
+HEROES.forEach((h,n) => {
+  const b = document.createElement('button');
+  b.textContent = h.icon + ' ' + h.name;
+  b.onclick = () => pick(n);
+  $('heroes').append(b);
+});
+pick(0);
+
+function polygon(x, y, r, n, rot) {
+  g.beginPath();
+  for (let k=0; k<=n; k++) g.lineTo(x+Math.cos(rot+k*6.283/n)*r, y+Math.sin(rot+k*6.283/n)*r);
+  g.stroke();
+}
+
+function territory(now) {
+  const age = now-zone;
+  if (!zone || age > 8000) return;
+  const fade = Math.min(1, age/600, (8000-age)/800), W = innerWidth, H = innerHeight;
+  const {c, sides} = HEROES[hero];
+  g.fillStyle = `rgba(${c[2]},${.22*fade})`;
+  g.fillRect(0,0,W,H);
+  g.strokeStyle = `rgba(${c[0]},${.5*fade})`; g.lineWidth = 2;
+  for (let k=0; k<9; k++) {
+    const q = (k/9 + age/4000) % 1;
+    polygon(W/2, H*.4, q*q*H, sides, age/1500 + k*.2);
+  }
+  for (let k=0; k<45; k++) {
+    const x = (k*97 + Math.sin(age/700+k)*30 + W) % W;
+    const speed = hero === 1 ? .08 : -.12;
+    const y = ((k*173 + age*speed*(1+k%3/3)) % H + H) % H;
+    g.fillStyle = `rgba(${c[k%2]},${fade})`;
+    g.beginPath(); g.arc(x, y, 2+k%4, 0, 7); g.fill();
+  }
+}
+
+function shape(points, color) {
+  g.fillStyle = color; g.beginPath();
+  points.forEach(([x,y]) => g.lineTo(x,y));
+  g.fill();
+}
+
+// Filtres des personnages, placés sur le visage (unité : hauteur du visage)
+function filter(now) {
+  if (!face) return;
+  const [top, chin, e1, e2, nose] = face;
+  const [l,r] = e1.x < e2.x ? [e1,e2] : [e2,e1];
+  const u = flat(top,chin), [a,b,c] = HEROES[hero].c.map(x => `rgb(${x})`);
+  g.save();
+  g.globalCompositeOperation = 'source-over';
+  g.translate(top.x, top.y);
+  g.rotate(Math.atan2(r.y-l.y, r.x-l.x));
+  g.scale(u,u);
+  if (hero === 0) {
+    for (const s of [-1,1]) shape([[s*.15,0],[s*.5,-.6],[s*.38,-.02]], b);
+    for (let k=-2; k<=2; k++) shape([[k*.1-.06,-.05],[k*.1,-.3-Math.sin(now/90+k)*.08],[k*.1+.06,-.05]], a);
+  } else if (hero === 1) {
+    for (let k=-3; k<=3; k++) shape([[k*.12-.06,0],[k*.12,-.45+Math.abs(k)*.08],[k*.12+.06,0],[k*.12,.05]], k%2 ? a : b);
+  } else {
+    g.strokeStyle = '#8a5a32'; g.lineWidth = .045;
+    for (const s of [-1,1]) {
+      g.beginPath(); g.moveTo(s*.2,0); g.lineTo(s*.42,-.35); g.lineTo(s*.35,-.6);
+      g.moveTo(s*.42,-.35); g.lineTo(s*.65,-.48); g.stroke();
+      for (const [x,y] of [[.35,-.6],[.65,-.48],[.42,-.35]]) {
+        g.fillStyle = a; g.beginPath(); g.ellipse(s*x,y,.09,.045,s*.6,0,7); g.fill();
+      }
+    }
+  }
+  g.restore();
+  g.fillStyle = c;
+  for (const s of [-1,1]) {
+    g.beginPath(); g.arc(nose.x+s*u*.23, nose.y+u*.04, u*.035, 0, 7); g.fill();
+  }
+}
+
+$('photo').onclick = () => c.toBlob(async blob => {
+  flash = performance.now(); sound(1500, 300, .12, 'square');
+  const file = new File([blob], 'orbes.png', {type:'image/png'});
+  if (navigator.canShare?.({files:[file]})) return navigator.share({files:[file]}).catch(() => {});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = file.name; a.click();
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (running && !document.hidden) navigator.wakeLock?.request('screen').catch(() => {});
+});
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(3, (now-last)/16.7); last = now;
+  const d = Math.min(2, devicePixelRatio||1);
+  const W = Math.round(innerWidth*d), H = Math.round(innerHeight*d);
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  g.setTransform(d,0,0,d,0,0);
+  if (!running || v.readyState < 2) return;
+  const a = toScreen({x:0,y:0}), b = toScreen({x:1,y:1});
+  shake *= .88**dt;
+  g.save();
+  if (shake > .5) g.translate((Math.random()-.5)*shake, (Math.random()-.5)*shake);
+  g.translate(a.x, a.y);
+  g.scale(Math.sign(b.x-a.x), 1);
+  g.drawImage(v, 0, 0, Math.abs(b.x-a.x), b.y-a.y);
+  g.restore();
+  g.fillStyle = 'rgba(13,10,36,.25)';
+  g.fillRect(0, 0, innerWidth, innerHeight);
+  detect(now);
+  g.globalCompositeOperation = 'lighter';
+  effects(now, dt);
+  g.globalCompositeOperation = 'source-over';
+  tip();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
