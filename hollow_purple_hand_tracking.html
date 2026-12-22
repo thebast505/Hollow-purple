@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hollow Purple — Hand Tracking</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#020006;color:#fff;font-family:Arial,sans-serif}
+  #app{position:fixed;inset:0;background:radial-gradient(circle at 50% 50%,#16002c 0,#05000b 45%,#000 100%)}
+  video{display:none}
+  canvas{position:absolute;inset:0;width:100%;height:100%}
+  #ui{position:absolute;left:50%;top:18px;transform:translateX(-50%);z-index:5;text-align:center;pointer-events:none}
+  h1{margin:0;font-size:clamp(20px,5vw,36px);letter-spacing:5px;text-shadow:0 0 15px #b000ff,0 0 35px #6d00ff}
+  #status{margin-top:8px;font-size:13px;opacity:.8}
+  #hint{position:absolute;bottom:22px;left:50%;transform:translateX(-50%);z-index:5;
+    width:min(92vw,600px);padding:11px 16px;border:1px solid #9a45ff66;border-radius:999px;
+    background:#12001dcc;backdrop-filter:blur(8px);text-align:center;font-size:13px;color:#e8d7ff}
+  #start{position:absolute;z-index:10;left:50%;top:50%;transform:translate(-50%,-50%);
+    border:1px solid #b65cff;background:#6c13c9;color:white;padding:15px 25px;border-radius:999px;
+    font-size:16px;box-shadow:0 0 30px #8c00ff99;cursor:pointer}
+  #start:active{transform:translate(-50%,-50%) scale(.97)}
+</style>
+</head>
+<body>
+<div id="app">
+  <video id="video" playsinline autoplay muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="ui"><h1>HOLLOW PURPLE</h1><div id="status">Caméra inactive</div></div>
+  <button id="start">ACTIVER LE HAND TRACKING</button>
+  <div id="hint">Écarte les mains pour charger l’énergie • rapproche-les pour concentrer la sphère</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+
+<script>
+const video=document.getElementById('video');
+const canvas=document.getElementById('canvas');
+const ctx=canvas.getContext('2d');
+const start=document.getElementById('start');
+const statusEl=document.getElementById('status');
+
+let W=innerWidth,H=innerHeight,DPR=Math.min(devicePixelRatio||1,2);
+let handsData=[];
+let particles=[];
+let t=0;
+let active=false;
+let smoothCenter={x:W/2,y:H/2};
+let smoothPower=0;
+
+function resize(){
+  W=innerWidth; H=innerHeight; DPR=Math.min(devicePixelRatio||1,2);
+  canvas.width=W*DPR; canvas.height=H*DPR;
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+addEventListener('resize',resize); resize();
+
+function rand(a,b){return a+Math.random()*(b-a)}
+function lerp(a,b,n){return a+(b-a)*n}
+
+function spawn(x,y,power=1){
+  const ang=Math.random()*Math.PI*2;
+  const r=rand(30,170)*(0.5+power);
+  particles.push({
+    x:x+Math.cos(ang)*r*.35,y:y+Math.sin(ang)*r*.35,
+    vx:Math.cos(ang)*rand(20,120)*(0.4+power),
+    vy:Math.sin(ang)*rand(20,120)*(0.4+power),
+    life:rand(.35,1),max:1,size:rand(1,4)*(0.7+power*1.5)
+  });
+  if(particles.length>900) particles.splice(0,100);
+}
+
+function drawGlowCircle(x,y,r,alpha=1){
+  const g=ctx.createRadialGradient(x,y,0,x,y,r);
+  g.addColorStop(0,`rgba(255,255,255,${.98*alpha})`);
+  g.addColorStop(.15,`rgba(225,170,255,${.9*alpha})`);
+  g.addColorStop(.42,`rgba(155,30,255,${.55*alpha})`);
+  g.addColorStop(1,'rgba(70,0,160,0)');
+  ctx.fillStyle=g; ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.fill();
+}
+
+function drawEnergy(x,y,r,power){
+  ctx.save();
+  ctx.globalCompositeOperation='lighter';
+
+  // outer aura
+  for(let i=0;i<5;i++){
+    ctx.strokeStyle=`rgba(${180+i*12},${70+i*25},255,${.10+power*.08})`;
+    ctx.lineWidth=2+i*2;
+    ctx.beginPath();
+    ctx.arc(x,y,r*(1.15+i*.10),t*(.3+i*.1),t*(.3+i*.1)+Math.PI*1.5);
+    ctx.stroke();
+  }
+
+  drawGlowCircle(x,y,r*1.8,power*.8);
+
+  // rotating energy ribbons
+  for(let k=0;k<8;k++){
+    const a=t*(.6+(k%2)*.25)+k*Math.PI/4;
+    ctx.strokeStyle=`rgba(${170+Math.floor(k*8)},${70+Math.floor(k*12)},255,${.45+power*.35})`;
+    ctx.lineWidth=rand(1.2,3.2);
+    ctx.beginPath();
+    for(let i=0;i<=70;i++){
+      const q=i/70;
+      const rr=r*(.45+q*.75);
+      const aa=a+q*2.7;
+      const xx=x+Math.cos(aa)*rr;
+      const yy=y+Math.sin(aa)*rr*.82;
+      if(i===0)ctx.moveTo(xx,yy); else ctx.lineTo(xx,yy);
+    }
+    ctx.stroke();
+  }
+
+  // core
+  drawGlowCircle(x,y,r*.62,1);
+  ctx.fillStyle='rgba(255,255,255,.92)';
+  ctx.beginPath();ctx.arc(x,y,r*.17,0,Math.PI*2);ctx.fill();
+
+  ctx.restore();
+}
+
+function getHandInfo(hand){
+  if(!hand||!hand.length)return null;
+  let minX=1,maxX=0,minY=1,maxY=0;
+  for(const p of hand){minX=Math.min(minX,p.x);maxX=Math.max(maxX,p.x);minY=Math.min(minY,p.y);maxY=Math.max(maxY,p.y)}
+  return {x:(minX+maxX)/2*W,y:(minY+maxY)/2*H,size:Math.hypot((maxX-minX)*W,(maxY-minY)*H)};
+}
+
+function onResults(results){
+  handsData=results.multiHandLandmarks||[];
+}
+
+function animate(){
+  requestAnimationFrame(animate);
+  t+=.016;
+
+  ctx.fillStyle='rgba(1,0,5,.24)';
+  ctx.fillRect(0,0,W,H);
+
+  // background stars
+  ctx.globalCompositeOperation='lighter';
+  for(let i=0;i<18;i++){
+    const x=(i*173+t*8)%W, y=(i*97)%H;
+    ctx.fillStyle='rgba(155,70,255,.22)';
+    ctx.fillRect(x,y,1,1);
+  }
+
+  const infos=handsData.map(getHandInfo).filter(Boolean);
+  let cx=W/2,cy=H/2,power=.35;
+
+  if(infos.length>=2){
+    cx=(infos[0].x+infos[1].x)/2;
+    cy=(infos[0].y+infos[1].y)/2;
+    const dist=Math.hypot(infos[0].x-infos[1].x,infos[0].y-infos[1].y);
+    power=Math.max(.15,Math.min(1,1-dist/Math.min(W,H)*.65));
+    statusEl.textContent='Deux mains détectées • énergie en charge';
+  } else if(infos.length===1){
+    cx=infos[0].x;cy=infos[0].y;power=.45;
+    statusEl.textContent='Une main détectée • stabilise la sphère';
+  } else {
+    statusEl.textContent=active?'Recherche des mains…':'Caméra inactive';
+  }
+
+  smoothCenter.x=lerp(smoothCenter.x,cx,.12);
+  smoothCenter.y=lerp(smoothCenter.y,cy,.12);
+  smoothPower=lerp(smoothPower,power,.08);
+
+  const r=Math.min(W,H)*(.075+.17*smoothPower);
+  if(Math.random()<.75) spawn(smoothCenter.x,smoothCenter.y,smoothPower);
+
+  // particle field
+  ctx.globalCompositeOperation='lighter';
+  for(const p of particles){
+    p.x+=p.vx*.016;p.y+=p.vy*.016;p.life-=.016;
+    const a=Math.max(0,p.life/p.max);
+    ctx.fillStyle=`rgba(190,100,255,${a*.75})`;
+    ctx.beginPath();ctx.arc(p.x,p.y,p.size,0,Math.PI*2);ctx.fill();
+  }
+  particles=particles.filter(p=>p.life>0);
+
+  drawEnergy(smoothCenter.x,smoothCenter.y,r,smoothPower);
+  ctx.globalCompositeOperation='source-over';
+
+  // subtle hand skeleton
+  if(active && handsData.length){
+    ctx.strokeStyle='rgba(210,160,255,.18)';
+    ctx.lineWidth=1;
+    for(const hand of handsData){
+      for(const p of hand){
+        ctx.beginPath();ctx.arc(p.x*W,p.y*H,2,0,Math.PI*2);ctx.stroke();
+      }
+    }
+  }
+}
+
+const hands=new Hands({locateFile:(file)=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+hands.setOptions({
+  maxNumHands:2,
+  modelComplexity:1,
+  minDetectionConfidence:.6,
+  minTrackingConfidence:.55
+});
+hands.onResults(onResults);
+
+start.onclick=async()=>{
+  try{
+    start.style.display='none';
+    statusEl.textContent='Demande d’accès à la caméra…';
+    const stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}},audio:false});
+    video.srcObject=stream;
+    active=true;
+    const camera=new Camera(video,{
+      onFrame:async()=>{await hands.send({image:video})},
+      width:1280,height:720
+    });
+    camera.start();
+  }catch(e){
+    start.style.display='block';
+    statusEl.textContent='Caméra refusée ou indisponible';
+    alert("Impossible d'accéder à la caméra. Vérifie l'autorisation caméra du navigateur.");
+  }
+};
+
+animate();
+</script>
+</body>
+</html>
