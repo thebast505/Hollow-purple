@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hand tracking : boules d’énergie</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#10142a;color:#fff;font-family:system-ui,sans-serif}
+  canvas{display:block;width:100%;height:100%;touch-action:none}
+  #panel{position:fixed;left:0;right:0;bottom:0;padding:16px 16px calc(16px + env(safe-area-inset-bottom));text-align:center}
+  #msg{margin:0 auto 12px;max-width:34em;text-shadow:0 1px 4px #000;line-height:1.4}
+  button{font:600 1rem system-ui,sans-serif;border:0;border-radius:99px;padding:14px 22px;margin:4px;background:#a44bff;color:#fff}
+  button.alt{background:#ffffff2e}
+  button:disabled{opacity:.5}
+  [hidden]{display:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted hidden></video>
+<div id="panel">
+  <p id="msg">Tiens le téléphone d’une main et filme ton autre main.</p>
+  <button id="go">Autoriser la caméra</button>
+  <button id="flip" class="alt" hidden>Changer de caméra</button>
+</div>
+
+<script type="module">
+import {HandLandmarker, FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+const v = $('v'), c = $('c'), g = c.getContext('2d');
+const BLUE = '#2f8bff', RED = '#ff3b4e', PURPLE = '#a44bff';
+let facing = 'environment', stream, detector, tracking = false;
+let hand = null, lastTime = -1;
+let purple = null, armed = true, history = [], shots = [];
+
+const say = t => $('msg').textContent = t;
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, (a.z || 0) - (b.z || 0));
+
+async function openCamera() {
+  if (!navigator.mediaDevices?.getUserMedia)
+    throw new Error('Caméra indisponible : ouvre la page en https.');
+  stream?.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: {facingMode: facing, width: {ideal: 1280}, height: {ideal: 720}}, audio: false
+  });
+  v.srcObject = stream;
+  await v.play();
+}
+
+async function loadDetector() {
+  const files = await FilesetResolver.forVisionTasks(
+    'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+  const make = delegate => HandLandmarker.createFromOptions(files, {
+    baseOptions: {delegate, modelAssetPath:
+      'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
+    runningMode: 'VIDEO', numHands: 1
+  });
+  try { return await make('GPU'); } catch { return make('CPU'); }
+}
+
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  try {
+    if (!stream) {
+      await openCamera();
+      $('go').textContent = 'Activer le hand tracking';
+      $('flip').hidden = false;
+      say('Caméra autorisée. Active le hand tracking.');
+    } else {
+      say('Chargement du hand tracking…');
+      detector ??= await loadDetector();
+      tracking = true;
+      $('go').hidden = true;
+      say('Lève l’index et le majeur, colle-les, puis pousse ta main vers l’avant.');
+    }
+  } catch (e) {
+    say(e.name === 'NotAllowedError'
+      ? 'Accès refusé. Autorise la caméra dans les réglages du navigateur, puis réessaie.'
+      : 'Erreur : ' + e.message);
+  }
+  $('go').disabled = false;
+};
+
+$('flip').onclick = async () => {
+  facing = facing === 'user' ? 'environment' : 'user';
+  history = []; hand = null; purple = null;
+  try { await openCamera(); } catch (e) { say('Erreur : ' + e.message); }
+};
+
+// Convertit un point de la vidéo en point de l’écran
+function toScreen(p) {
+  const s = Math.max(innerWidth / v.videoWidth, innerHeight / v.videoHeight);
+  let x = (innerWidth - v.videoWidth * s) / 2 + p.x * v.videoWidth * s;
+  const y = (innerHeight - v.videoHeight * s) / 2 + p.y * v.videoHeight * s;
+  if (facing === 'user') x = innerWidth - x;
+  return {x, y};
+}
+
+function ball(x, y, r, color, now) {
+  const pulse = r * (1 + Math.sin(now / 90) * .06);
+  const gr = g.createRadialGradient(x, y, 0, x, y, pulse * 2);
+  gr.addColorStop(0, '#fff');
+  gr.addColorStop(.25, color);
+  gr.addColorStop(.5, color + 'cc');
+  gr.addColorStop(1, color + '00');
+  g.fillStyle = gr;
+  g.beginPath();
+  g.arc(x, y, pulse * 2, 0, Math.PI * 2);
+  g.fill();
+}
+
+function play(now) {
+  if (!hand) { purple = null; history = []; armed = true; return; }
+  const {lm, world} = hand;
+  // Un doigt est levé si son bout est nettement plus loin du poignet que son articulation
+  const up = (tip, pip) => dist(world[tip], world[0]) > dist(world[pip], world[0]) * 1.18;
+  const index = up(8, 6), middle = up(12, 10);
+  const a = toScreen(lm[8]), b = toScreen(lm[12]);
+  const palm = Math.max(dist(toScreen(lm[0]), toScreen(lm[9])),
+                        dist(toScreen(lm[5]), toScreen(lm[17])) * 1.4);
+  const gap = dist(world[8], world[12]) / dist(world[0], world[9]);
+  const r = Math.max(10, palm * .16);
+
+  if (!index || !middle) { purple = null; armed = true; history = []; }
+  else if (gap > .6) armed = true;
+  if (index && middle && armed && !purple && gap < .32) {
+    purple = {born: now}; history = [];
+  }
+
+  if (!purple) {
+    if (index) ball(a.x, a.y, r, BLUE, now);
+    if (middle) ball(b.x, b.y, r, RED, now);
+    return;
+  }
+
+  const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
+  ball(x, y, r * 1.7, PURPLE, now);
+
+  // Geste vers l’avant : la main change vite de taille à l’image
+  history.push({t: now, palm});
+  history = history.filter(h => now - h.t < 350);
+  const ratio = palm / history[0].palm;
+  const pushed = facing === 'user' ? ratio > 1.25 : ratio < .8;
+  if (pushed && now - purple.born > 400) {
+    shots.push({x, y, r: r * 1.7, t: now});
+    purple = null; armed = false; history = [];
+  }
+}
+
+function frame(now) {
+  const d = devicePixelRatio || 1;
+  if (c.width !== Math.round(innerWidth * d) || c.height !== Math.round(innerHeight * d)) {
+    c.width = Math.round(innerWidth * d);
+    c.height = Math.round(innerHeight * d);
+  }
+  g.setTransform(d, 0, 0, d, 0, 0);
+  g.clearRect(0, 0, innerWidth, innerHeight);
+
+  if (v.readyState >= 2) {
+    const a = toScreen({x: 0, y: 0}), b = toScreen({x: 1, y: 1});
+    g.save();
+    g.translate(a.x, a.y);
+    g.scale(Math.sign(b.x - a.x), 1);
+    g.drawImage(v, 0, 0, Math.abs(b.x - a.x), b.y - a.y);
+    g.restore();
+
+    if (tracking) {
+      if (v.currentTime !== lastTime) {
+        lastTime = v.currentTime;
+        const res = detector.detectForVideo(v, now);
+        hand = res.landmarks.length ? {lm: res.landmarks[0], world: res.worldLandmarks[0]} : null;
+      }
+      play(now);
+    }
+  }
+
+  // Boules lancées : elles s’éloignent vers le centre en rétrécissant
+  shots = shots.filter(s => now - s.t < 900);
+  for (const s of shots) {
+    const k = (now - s.t) / 900;
+    for (let i = 4; i >= 0; i--) {
+      const q = Math.max(0, k - i * .04), e = 1 - (1 - q) ** 3;
+      ball(s.x + (innerWidth / 2 - s.x) * e, s.y + (innerHeight * .35 - s.y) * e,
+           s.r * (1 - q * .9) * (1 - i * .15), PURPLE, now);
+    }
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
